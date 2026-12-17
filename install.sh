@@ -529,7 +529,65 @@ wait_for_tls() {
     return 0
 }
 
+# Повторяет символ _char _count раз (для рамок таблиц).
+repeat_char() {
+    local _count="$1" _char="$2" _spaces
+    printf -v _spaces '%*s' "$_count" ''
+    printf '%s' "${_spaces// /$_char}"
+}
+
+# print_table3: таблица из трёх колонок. Первые три аргумента — заголовок,
+# остальные — строки по три ячейки. Ширина колонок подбирается по содержимому.
+print_table3() {
+    # C.UTF-8 нужен, чтобы ${#...} считал буквы, а не байты, и рамки не «плыли».
+    local LC_ALL=C.UTF-8
+    local -a _cells=("$@")
+    local _i _n _w0=0 _w1=0 _w2=0
+    local _d0 _d1 _d2 _row0 _row1 _row2 _p0 _p1 _p2
+
+    if (( ${#_cells[@]} < 3 || ${#_cells[@]} % 3 != 0 )); then
+        printf 'print_table3: нужно не менее трёх ячеек, их число должно делиться на 3\n' >&2
+        return 1
+    fi
+
+    for ((_i = 0; _i < ${#_cells[@]}; _i += 3)); do
+        _n=${#_cells[$_i]}
+        (( _n > _w0 )) && _w0=$_n
+        _n=${#_cells[$((_i + 1))]}
+        (( _n > _w1 )) && _w1=$_n
+        _n=${#_cells[$((_i + 2))]}
+        (( _n > _w2 )) && _w2=$_n
+    done
+
+    printf -v _d0 '%*s' "$((_w0 + 2))" ''
+    printf -v _d1 '%*s' "$((_w1 + 2))" ''
+    printf -v _d2 '%*s' "$((_w2 + 2))" ''
+    _d0="${_d0// /-}"
+    _d1="${_d1// /-}"
+    _d2="${_d2// /-}"
+
+    printf '  +%s+%s+%s+\n' "$_d0" "$_d1" "$_d2"
+    for ((_i = 0; _i < ${#_cells[@]}; _i += 3)); do
+        _row0="${_cells[$_i]}"
+        _row1="${_cells[$((_i + 1))]}"
+        _row2="${_cells[$((_i + 2))]}"
+        _p0='' _p1='' _p2=''
+        if (( _w0 > ${#_row0} )); then printf -v _p0 '%*s' "$((_w0 - ${#_row0}))" ''; fi
+        if (( _w1 > ${#_row1} )); then printf -v _p1 '%*s' "$((_w1 - ${#_row1}))" ''; fi
+        if (( _w2 > ${#_row2} )); then printf -v _p2 '%*s' "$((_w2 - ${#_row2}))" ''; fi
+        printf '  | %s%s | %s%s | %s%s |\n' "$_row0" "$_p0" "$_row1" "$_p1" "$_row2" "$_p2"
+        if (( _i == 0 )); then
+            printf '  +%s+%s+%s+\n' "$_d0" "$_d1" "$_d2"
+        fi
+    done
+    printf '  +%s+%s+%s+\n' "$_d0" "$_d1" "$_d2"
+}
+
 print_summary() {
+    local _naive_link
+    printf -v _naive_link 'naive+https://%s:%s@%s:%s' \
+        "$NAIVE_USER" "$NAIVE_PASS" "$NAIVE_DOMAIN" "$NAIVE_PORT"
+
     cat <<EOF
 
 =====================================================================
@@ -537,24 +595,40 @@ print_summary() {
 =====================================================================
   IP сервера: $PUBLIC_IP
 
-  NAIVE (HTTPS-прокси Caddy + forwardproxy)
-    домен / порт:   $NAIVE_DOMAIN:$NAIVE_PORT (TCP)
-    ссылка:         naive+https://$NAIVE_USER:$NAIVE_PASS@$NAIVE_DOMAIN:$NAIVE_PORT
-    файл ссылки:    $NAIVE_LINK_FILE
-    служба:         systemctl status naive
-    журнал:         journalctl -u naive -n 80 --no-pager
+  ПАРАМЕТРЫ ПОДКЛЮЧЕНИЙ
+EOF
+    print_table3 \
+        "Параметр" "NaiveProxy" "mieru" \
+        "Сервер" "$NAIVE_DOMAIN" "$PUBLIC_IP" \
+        "Порт" "$NAIVE_PORT/TCP" "$MITA_PORT/UDP" \
+        "Транспорт" "TCP + TLS" "UDP" \
+        "Сертификат" "автоматически (ACME)" "-" \
+        "MTU" "-" "1400" \
+        "Мультиплексирование" "-" "MULTIPLEXING_LOW" \
+        "Handshake" "-" "HANDSHAKE_STANDARD"
 
-  MIERU (mita)
-    сервер:         $PUBLIC_IP
-    порт:           $MITA_PORT (UDP)
-    пользователь:   $MITA_USER
-    пароль:         $MITA_PASS
-    конфиг клиента: $MITA_CLIENT_FILE
-    служба:         systemctl status mita
-    статус:         mita status
-    журнал:         journalctl -u mita -n 80 --no-pager
+    printf '\n  УЧЁТНЫЕ ДАННЫЕ\n'
+    print_table3 \
+        "Сервис" "Пользователь" "Пароль" \
+        "NaiveProxy" "$NAIVE_USER" "$NAIVE_PASS" \
+        "mieru" "$MITA_USER" "$MITA_PASS"
 
-  Файл параметров установки (там же пароли, chmod 600):
+    printf '\n  ГОТОВЫЕ КОНФИГУРАЦИИ\n'
+    print_table3 \
+        "Сервис" "Что использовать" "Файл" \
+        "NaiveProxy" "ссылка naive+https://..." "$NAIVE_LINK_FILE" \
+        "mieru" "JSON клиента mieru" "$MITA_CLIENT_FILE"
+
+    cat <<EOF
+
+  Ссылка NaiveProxy (готова к вставке):
+    $_naive_link
+
+  Управление службами:
+    systemctl status naive  |  journalctl -u naive -n 80 --no-pager
+    systemctl status mita   |  mita status  |  journalctl -u mita -n 80 --no-pager
+
+  Файл параметров установки (пароли, chmod 600):
     $STATE_FILE
 
   ЕСЛИ НЕ ПОДКЛЮЧАЕТСЯ — проверьте:
