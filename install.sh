@@ -15,9 +15,11 @@
 #  Скрипт спрашивает:
 #    - домен для naive (A-запись должна указывать на этот VPS);
 #    - порт для naive (по умолчанию 443/TCP);
-#    - UDP-порт для mieru (по умолчанию 9010/UDP).
+#    - UDP-порт для mieru (по умолчанию 9010/UDP);
+#    - логины и пароли для naive и mieru.
 #
-#  Пароли генерируются случайно и сохраняются в /etc/naive-mieru-installer.conf
+#  Логины и пароли можно задать вручную. Если пароль оставить пустым,
+#  он генерируется случайно. Данные сохраняются в /etc/naive-mieru-installer.conf
 #  (chmod 600). Ссылки/конфиги для подключения:
 #    /root/naive-link.txt
 #    /root/mieru-client.json
@@ -60,8 +62,13 @@ usage() {
     cat <<'EOF'
 Использование: sudo bash install.sh
 
-Скрипт задаст вопросы (домен и порт naive, UDP-порт mieru) и установит
-NaiveProxy (Caddy forwardproxy) и mieru (mita) на Ubuntu 24.04 x86_64.
+Скрипт задаст вопросы (домен и порт naive, UDP-порт mieru, логины и пароли)
+и установит NaiveProxy (Caddy forwardproxy) и mieru (mita) на Ubuntu 24.04 x86_64.
+
+Логин можно ввести свой или согласиться со значением по умолчанию
+(naive / mieru). Пароль вводится скрыто; пустой пароль при первой установке
+генерируется автоматически. При повторном запуске Enter оставляет прежние
+логин и пароль.
 
 Переменные окружения (необязательно):
   NAIVE_FP_VERSION=v2.11.7-naive2  версия Caddy forwardproxy
@@ -139,6 +146,55 @@ validate_ipv4() {
     fi
 }
 
+validate_username() {
+    local LC_ALL=C
+    local _username="$1"
+    if (( ${#_username} < 1 || ${#_username} > 64 )); then
+        echo "    Логин должен содержать от 1 до 64 символов." >&2
+        return 1
+    fi
+    if [[ ! "$_username" =~ ^[A-Za-z0-9._@+-]+$ ]]; then
+        echo "    Логин: латинские буквы, цифры и знаки . _ @ + - (без пробелов)." >&2
+        return 1
+    fi
+}
+
+validate_password() {
+    local LC_ALL=C
+    local _password="$1" _bad
+    if (( ${#_password} < 8 || ${#_password} > 64 )); then
+        echo "    Пароль должен содержать от 8 до 64 символов." >&2
+        return 1
+    fi
+    if [[ ! "$_password" =~ ^[!-~]+$ ]]; then
+        echo "    В пароле допустимы только видимые ASCII-символы без пробелов (латиница, цифры, знаки)." >&2
+        return 1
+    fi
+    for _bad in '"' '\' '{' '}'; do
+        if [[ "$_password" == *"$_bad"* ]]; then
+            echo '    В пароле нельзя использовать двойные кавычки, обратный слэш и фигурные скобки.' >&2
+            return 1
+        fi
+    done
+}
+
+# Процентное кодирование для данных пользователя в ссылке naive+https://...
+urlencode() {
+    local LC_ALL=C
+    local _input="$1" _out="" _ch _hex _i
+    for ((_i = 0; _i < ${#_input}; _i++)); do
+        _ch="${_input:_i:1}"
+        case "$_ch" in
+            [A-Za-z0-9._~-]) _out+="$_ch" ;;
+            *)
+                printf -v _hex '%%%02X' "'$_ch"
+                _out+="$_hex"
+                ;;
+        esac
+    done
+    printf '%s' "$_out"
+}
+
 # ask_value <имя_переменной> <текст_вопроса> <значение_по_умолчанию> <валидатор>
 ask_value() {
     local _var="$1" _prompt="$2" _default="${3:-}" _validator="${4:-}" _value=""
@@ -157,6 +213,66 @@ ask_value() {
             continue
         fi
         if [[ -n "$_validator" ]] && ! "$_validator" "$_value"; then
+            continue
+        fi
+        printf -v "$_var" '%s' "$_value"
+        return 0
+    done
+}
+
+# ask_username <имя_переменной> <текст_вопроса> <значение_по_умолчанию>
+# В отличие от ask_value не удаляет пробелы внутри значения: недопустимый
+# логин должен вызвать ошибку, а не молча превратиться в другой логин.
+ask_username() {
+    local _var="$1" _prompt="$2" _default="${3:-}" _value=""
+    while true; do
+        read -r -p "$_prompt [$_default]: " _value || { echo; die "Ввод прерван."; }
+        _value="${_value#"${_value%%[![:space:]]*}"}"
+        _value="${_value%"${_value##*[![:space:]]}"}"
+        if [[ -z "$_value" ]]; then
+            _value="$_default"
+        fi
+        if [[ -z "$_value" ]]; then
+            echo "    Значение не может быть пустым."
+            continue
+        fi
+        if validate_username "$_value"; then
+            printf -v "$_var" '%s' "$_value"
+            return 0
+        fi
+    done
+}
+
+# ask_password <имя_переменной> <текст_вопроса> <текущее значение или "">
+# Ввод не отображается. Enter оставляет текущий пароль, а если его ещё нет —
+# генерирует случайный. Для ручного пароля запрашивается подтверждение.
+ask_password() {
+    local _var="$1" _prompt="$2" _current="${3:-}" _value="" _confirm="" _hint=""
+    while true; do
+        if [[ -n "$_current" ]]; then
+            _hint="Enter — оставить текущий"
+        else
+            _hint="Enter — сгенерировать автоматически"
+        fi
+        read -r -s -p "$_prompt [$_hint]: " _value || { echo; die "Ввод прерван."; }
+        printf '\n'
+        if [[ -z "$_value" ]]; then
+            if [[ -n "$_current" ]]; then
+                _value="$_current"
+            else
+                _value="$(openssl rand -hex 16)"
+                echo "    Пароль сгенерирован автоматически."
+            fi
+            printf -v "$_var" '%s' "$_value"
+            return 0
+        fi
+        if ! validate_password "$_value"; then
+            continue
+        fi
+        read -r -s -p "    Повторите пароль: " _confirm || { echo; die "Ввод прерван."; }
+        printf '\n'
+        if [[ "$_value" != "$_confirm" ]]; then
+            echo "    Пароли не совпадают — попробуйте ещё раз."
             continue
         fi
         printf -v "$_var" '%s' "$_value"
@@ -219,11 +335,11 @@ save_state() {
 if [[ -f "$STATE_FILE" ]]; then
     # shellcheck disable=SC1090
     . "$STATE_FILE"
-    info "Найдена прошлая установка ($STATE_FILE) — пароли и параметры подключения сохраняю."
+    info "Найдена прошлая установка ($STATE_FILE) — текущие параметры и учётные данные подставлю по умолчанию (Enter — оставить)."
 else
     if [[ -e "$NAIVE_DIR/Caddyfile" || -e "/etc/mita/server.conf.pb" || -e "$MITA_CONFIG_FILE" ]]; then
         warn "На сервере уже есть установка naive или mieru, но файла состояния скрипта нет."
-        read -r -p "Продолжить и перенастроить сервисы (будут созданы новые пароли)? [y/N]: " _answer || _answer=""
+        read -r -p "Продолжить и перенастроить сервисы (логины и пароли можно будет задать ниже)? [y/N]: " _answer || _answer=""
         case "$_answer" in
             y|Y|yes|Yes|YES|д|Д|да|Да) ;;
             *) echo "Отменено."; exit 0 ;;
@@ -240,10 +356,15 @@ NAIVE_DOMAIN="${NAIVE_DOMAIN,,}"
 ask_value NAIVE_PORT "Порт для naive (TCP)" "${NAIVE_PORT:-443}" validate_naive_port
 ask_value MITA_PORT "UDP-порт для mieru" "${MITA_PORT:-9010}" validate_mita_port
 
-NAIVE_USER="${NAIVE_USER:-naive}"
-NAIVE_PASS="${NAIVE_PASS:-$(openssl rand -hex 16)}"
-MITA_USER="${MITA_USER:-mieru}"
-MITA_PASS="${MITA_PASS:-$(openssl rand -hex 16)}"
+echo
+echo "---------------- Учётные данные ----------------"
+echo "Логины и пароли можно задать свои. Enter для логина — значение по умолчанию;"
+echo "пустой пароль: при первой установке — сгенерировать случайный, при повторной — оставить прежний."
+
+ask_username NAIVE_USER "Логин для NaiveProxy" "${NAIVE_USER:-naive}"
+ask_password NAIVE_PASS "Пароль для NaiveProxy" "${NAIVE_PASS:-}"
+ask_username MITA_USER "Логин для mieru" "${MITA_USER:-mieru}"
+ask_password MITA_PASS "Пароль для mieru" "${MITA_PASS:-}"
 
 PUBLIC_IP="${PUBLIC_IP:-}"
 _detected_ip="$(detect_public_ip || true)"
@@ -301,7 +422,7 @@ install_naive() {
 :$NAIVE_PORT, $NAIVE_DOMAIN:$NAIVE_PORT {
 	tls force_automate
 	forward_proxy {
-		basic_auth $NAIVE_USER $NAIVE_PASS
+		basic_auth "$NAIVE_USER" "$NAIVE_PASS"
 		hide_ip
 		hide_via
 		probe_resistance
@@ -493,7 +614,10 @@ EOF
 # 4. Ссылка для naive и firewall
 # ---------------------------------------------------------------------------
 write_naive_link() {
-    printf 'naive+https://%s:%s@%s:%s\n' "$NAIVE_USER" "$NAIVE_PASS" "$NAIVE_DOMAIN" "$NAIVE_PORT" > "$NAIVE_LINK_FILE"
+    local _user_url _pass_url
+    _user_url="$(urlencode "$NAIVE_USER")"
+    _pass_url="$(urlencode "$NAIVE_PASS")"
+    printf 'naive+https://%s:%s@%s:%s\n' "$_user_url" "$_pass_url" "$NAIVE_DOMAIN" "$NAIVE_PORT" > "$NAIVE_LINK_FILE"
     chmod 600 "$NAIVE_LINK_FILE"
 }
 
@@ -584,9 +708,11 @@ print_table3() {
 }
 
 print_summary() {
-    local _naive_link
+    local _naive_link _user_url _pass_url
+    _user_url="$(urlencode "$NAIVE_USER")"
+    _pass_url="$(urlencode "$NAIVE_PASS")"
     printf -v _naive_link 'naive+https://%s:%s@%s:%s' \
-        "$NAIVE_USER" "$NAIVE_PASS" "$NAIVE_DOMAIN" "$NAIVE_PORT"
+        "$_user_url" "$_pass_url" "$NAIVE_DOMAIN" "$NAIVE_PORT"
 
     cat <<EOF
 
